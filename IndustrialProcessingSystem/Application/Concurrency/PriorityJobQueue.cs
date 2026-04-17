@@ -22,6 +22,7 @@ namespace IndustrialProcessingSystem.Application.Concurrency
                 _priorityQueue.Enqueue(job, job.Priority);
             }
         }
+
         public Job Dequeue()
         {
             lock (_locker)
@@ -31,6 +32,15 @@ namespace IndustrialProcessingSystem.Application.Concurrency
                     return _priorityQueue.Dequeue();
                 }
                 return null;
+            }
+        }
+
+        public IEnumerable<(Job Element, int Priority)> GetUnorderedItems()
+        {
+            lock (_locker)
+            {
+                return _priorityQueue.UnorderedItems.ToList(); // we make snapshot of our current state 
+                // if someone tries to read while queue is chaging
             }
         }
     }

@@ -1,4 +1,6 @@
-﻿using IndustrialProcessingSystem.Application.Concurrency;
+﻿using System.Collections.Generic;
+using System.Diagnostics;
+using IndustrialProcessingSystem.Application.Concurrency;
 using IndustrialProcessingSystem.Domain.Models;
 
 namespace IndustrialProcessingSystem.Application.Services
@@ -9,15 +11,15 @@ namespace IndustrialProcessingSystem.Application.Services
         private readonly int _workerCount;
         private readonly PriorityJobQueue _jobQueue;
         private readonly JobProcessor _jobProcessor;
-        private readonly Dictionary<Guid, TaskCompletionSource<int>> _pendingJobs = new();
+        private readonly Dictionary<Job, TaskCompletionSource<int>> _pendingJobs = new();
         private readonly HashSet<Guid> _processedJobIds = new();
         private readonly object _locker = new object();
         private readonly Thread[] _workers;
         private volatile bool _isRunning;
 
         // events
-        public event Action<Guid, int> JobCompleted;
-        public event Action<Guid, string> JobFailed;
+        public event Action<Job, int, double> JobCompleted;
+        public event Action<Job, string> JobFailed;
 
         public ProcessingSystem(int workerCount, int maxQueueSize)
         {
@@ -50,12 +52,17 @@ namespace IndustrialProcessingSystem.Application.Services
         {
             lock (_locker)
             {
+                if (_processedJobIds.Contains(job.Id) || _pendingJobs.ContainsKey(job))
+                {
+                    throw new InvalidOperationException($"job with ID {job.Id} has already been submitted or processed.");
+                }
+
                 if (_jobQueue.Count >= _maxQueueSize)
                 {
                     throw new InvalidOperationException("queue is full");
                 }
                 var completion = new TaskCompletionSource<int>();
-                _pendingJobs[job.Id] = completion;
+                _pendingJobs[job] = completion;
                 _jobQueue.Enqueue(job);
                 return new JobHandle(job.Id, completion.Task);
             }
@@ -63,37 +70,93 @@ namespace IndustrialProcessingSystem.Application.Services
 
         public void WorkerLoop()
         {
+            Stopwatch sw = new Stopwatch();
             while (_isRunning)
             {
                 Job job = _jobQueue.Dequeue();
                 if (job != null)
                 {
-                    try
+                    int attempts = 0;
+                    bool isSuccess = false;
+                    while (attempts < 3 && !isSuccess)
                     {
-                        int result = _jobProcessor.Execute(job);
-                        lock (_locker)
+                        attempts++;
+                        sw.Restart();
+                        try
                         {
-                            if (_pendingJobs.TryGetValue(job.Id, out var completion))
+                            var task = Task.Run(() => _jobProcessor.Execute(job));
+                            if (task.Wait(2000))
                             {
-                                completion.SetResult(result);
-                                _pendingJobs.Remove(job.Id);
+                                int result = task.Result;
+                                sw.Stop();
+
+                                FinalizeJob(job, result, sw.Elapsed.TotalMilliseconds);
+                                isSuccess = true;
+                            }
+                            else
+                            {
+                                throw new TimeoutException("job execution timed out");
                             }
                         }
-                        JobCompleted?.Invoke(job.Id, result);
-                    }
-                    catch (Exception e)
-                    {
-                        lock (_locker)
+                        catch (Exception e)
                         {
-                            if (_pendingJobs.TryGetValue(job.Id, out var completion))
+                            sw.Stop();
+                            if (attempts == 3)
                             {
-                                completion.SetException(e);
-                                _pendingJobs.Remove(job.Id);
+                                HandleJobFailure(job, $"ABORT: {e.InnerException?.Message ?? e.Message}");
                             }
-                            JobFailed?.Invoke(job.Id, e.Message);
                         }
                     }
                 }
+            }
+        }
+
+        private void FinalizeJob(Job job, int result, double duration)
+        {
+            lock (_locker)
+            {
+                if (_pendingJobs.TryGetValue(job, out var completion))
+                {
+                    completion.SetResult(result);
+                    _pendingJobs.Remove(job);
+                    _processedJobIds.Add(job.Id);
+                }
+            }
+            JobCompleted?.Invoke(job, result, duration);
+        }
+
+        private void HandleJobFailure(Job job, string message)
+        {
+            lock (_locker)
+            {
+                if (_pendingJobs.TryGetValue(job, out var completion))
+                {
+                    completion.SetException(new Exception(message));
+                    _pendingJobs.Remove(job);
+                }
+            }
+            JobFailed?.Invoke(job, message);
+        }
+
+        public IEnumerable<Job> GetTopJobs(int n)
+        {
+            lock (_locker)
+            {
+                return _jobQueue.GetUnorderedItems()
+                    .OrderBy(x => x.Priority)
+                    .Take(n)
+                    .Select(x => x.Element)
+                    .ToList();
+            }
+        }
+
+        public Job GetJob(Guid id)
+        {
+            lock (_locker)
+            {
+                return _jobQueue.GetUnorderedItems()
+                    .Select(x => x.Element)
+                    .FirstOrDefault(j => j.Id == id);
             }
         }
     }
